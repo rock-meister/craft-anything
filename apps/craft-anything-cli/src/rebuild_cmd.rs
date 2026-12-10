@@ -89,9 +89,15 @@ fn ensure_agent(hub: &AiHub, requested: Option<&str>) -> Result<(), ToolError> {
     }
     // An explicit name may be an installed agent that isn't added yet: add only that one. With no
     // name, add the first agent found.
-    if let Some(d) = hub.detect().into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli && requested.is_none_or(|name| d.suggestion.name == name)) {
+    let report = hub.detect_report();
+    if let Some(d) = report.found.into_iter().find(|d| d.suggestion.kind == BackendKind::AgentCli && requested.is_none_or(|name| d.suggestion.name == name)) {
         eprintln!("Using {} ({}).", d.suggestion.name, d.reason);
         hub.add_backend(d.suggestion, None)?;
+    } else {
+        // The agent may be there: say that a search for it gave no answer.
+        for left_out in report.left_out.iter().filter(|l| l.part.finds_agents()) {
+            eprintln!("note: {}", left_out.message());
+        }
     }
     Ok(())
 }
@@ -145,7 +151,16 @@ fn run(cli: &Cli, a: &RebuildArgs) -> Result<bool, ToolError> {
                 (None, Some(d)) => Place::In(d),
                 (None, None) => Place::Projects,
             };
-            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), a.generate_assets, a.backend.as_deref())?;
+            // Generated assets are paid from the person's keys: only the person turns them on, not
+            // a coding agent the app started (it runs this CLI with `AGENT_ENV` set).
+            let agent = std::env::var_os(craft_anything_engine::AGENT_ENV).is_some();
+            if agent && a.generate_assets {
+                eprintln!(
+                    "craft-anything-cli: --generate-assets is ignored: a coding agent started by Craft Anything is running this command, and only the person can turn on generated assets. The project starts with them off."
+                );
+            }
+            let generate_assets = a.generate_assets && !agent;
+            let ws = rebuild::project::new_project(&settings, &a.target, &a.request, place, a.build_with.as_deref(), generate_assets, a.backend.as_deref())?;
             if folder.is_some() {
                 engine.session().remember_project(&ws.root)?;
             }
@@ -294,6 +309,12 @@ fn prompt_answer(r: &Request) -> Answer {
                 Some(c) => Answer { choice: Some(c.clone()), ..Default::default() },
                 None => Answer { text: Some(line), ..Default::default() },
             }
+        }
+        // An approval with no kind of action (going past a spending limit) is only allowed once.
+        RequestKind::Approval if r.action.is_none() => {
+            print!("Allow? [y]es / [n]o: ");
+            let _ = std::io::stdout().flush();
+            Answer { allow: Some(read_line().to_lowercase().starts_with('y')), ..Default::default() }
         }
         RequestKind::Approval => {
             print!("Allow? [y]es / [a]lways for this project / [n]o: ");
